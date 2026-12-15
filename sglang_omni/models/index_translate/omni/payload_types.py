@@ -65,6 +65,7 @@ class EncoderOutputs(TypedDict, total=False):
     image_grid_thw: torch.Tensor
     audio_embeds: torch.Tensor
     audio_feature_lengths: torch.Tensor
+    audio_output_lengths: torch.Tensor
 
 
 class ThinkerModelInputs(TypedDict, total=False):

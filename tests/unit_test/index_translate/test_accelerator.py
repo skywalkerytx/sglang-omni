@@ -17,8 +17,14 @@ from pathlib import Path
 
 import httpx
 import pytest
+import torch
 
+from sglang_omni.models.index_translate.audio import build_feature_extractor
+from sglang_omni.models.index_translate.omni.components.audio_encoder import (
+    IndexOmniAudioEncoder,
+)
 from sglang_omni.utils import find_available_port
+from sglang_omni.utils.audio import load_audio
 from tests.unit_test.fixtures.accelerator import require_cuda
 from tests.utils import REPO_ROOT, server_log_file, start_server_from_cmd, stop_server
 
@@ -181,6 +187,51 @@ def test_omni_real_checkpoint_text(tmp_path_factory: pytest.TempPathFactory) -> 
         assert content.strip()
     finally:
         stop_server(process)
+
+
+def test_omni_audio_encoder_handles_variable_lengths() -> None:
+    require_cuda()
+    model_path = env_model_path("INDEX_OMNI_TEST_MODEL")
+    feature_extractor = build_feature_extractor()
+    clips = []
+    for path in (
+        REPO_ROOT / "tests" / "data" / "query_to_cars.wav",
+        REPO_ROOT / "tests" / "data" / "query_to_draw.wav",
+    ):
+        waveform = load_audio(str(path), target_sample_rate=16000)
+        extracted = feature_extractor(
+            waveform,
+            sampling_rate=16000,
+            return_tensors="pt",
+            return_attention_mask=True,
+        )
+        length = int(extracted.attention_mask.sum().item())
+        clips.append(extracted.input_features[0, :, :length].contiguous())
+    lengths = [int(clip.shape[-1]) for clip in clips]
+    encoder = IndexOmniAudioEncoder(str(model_path), device="cuda")
+    single = torch.cat(
+        [
+            encoder(
+                input_features=clip,
+                audio_feature_lengths=torch.tensor([length], device="cuda"),
+            )["audio_embeds"]
+            for clip, length in zip(clips, lengths)
+        ],
+        dim=0,
+    )
+    max_length = max(lengths)
+    padded = torch.zeros(2, 128, max_length, device="cuda")
+    mask = torch.zeros(2, max_length, dtype=torch.bool, device="cuda")
+    for index, (clip, length) in enumerate(zip(clips, lengths)):
+        padded[index, :, :length] = clip.to(device="cuda")
+        mask[index, :length] = True
+    result = encoder(
+        input_features=padded,
+        feature_attention_mask=mask,
+        audio_feature_lengths=torch.tensor(lengths, device="cuda"),
+    )
+    assert torch.equal(result["audio_embeds"], single)
+    assert result["audio_feature_lengths"].tolist() == lengths
 
 
 def test_s2st_real_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> None:

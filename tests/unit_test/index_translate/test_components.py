@@ -133,6 +133,51 @@ def test_audio_encoder_loads_audio_view_and_matches_tiny_model(
         @ connector_weight.t()
     )
     assert torch.allclose(outputs["audio_embeds"], expected, atol=1e-5)
+    assert outputs["audio_feature_lengths"].tolist() == [100]
+    assert outputs["audio_output_lengths"].tolist() == [13]
+
+    batch_features = torch.randn(2, 8, 100)
+    batch_mask = torch.zeros(2, 100, dtype=torch.bool)
+    batch_mask[0, :60] = True
+    batch_mask[1, :] = True
+    batch_lengths = torch.tensor([60, 100])
+    masked = encoder(
+        input_features=batch_features,
+        feature_attention_mask=batch_mask,
+        audio_feature_lengths=batch_lengths,
+    )
+    expected_batch = (
+        torch.cat(
+            [
+                reference(
+                    batch_features[0][:, :60],
+                    feature_lens=torch.tensor([60]),
+                ).last_hidden_state,
+                reference(
+                    batch_features[1],
+                    feature_lens=torch.tensor([100]),
+                ).last_hidden_state,
+            ],
+            dim=0,
+        )
+        @ connector_weight.t()
+    )
+    assert torch.allclose(masked["audio_embeds"], expected_batch, atol=1e-5)
+    assert masked["audio_feature_lengths"].tolist() == [60, 100]
+    assert masked["audio_output_lengths"].tolist() == [8, 13]
+
+    by_length = encoder(
+        input_features=batch_features,
+        audio_feature_lengths=batch_lengths,
+    )
+    assert torch.allclose(by_length["audio_embeds"], expected_batch, atol=1e-5)
+
+    concatenated = torch.cat([batch_features[0][:, :60], batch_features[1]], dim=-1)
+    packed = encoder(
+        input_features=concatenated,
+        audio_feature_lengths=batch_lengths,
+    )
+    assert torch.allclose(packed["audio_embeds"], expected_batch, atol=1e-5)
 
 
 def test_thinker_registration_package_exposes_entry_classes():

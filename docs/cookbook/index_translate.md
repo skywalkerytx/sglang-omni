@@ -197,6 +197,8 @@ python benchmarks/index_translate_memory.py \
 
 The Echo S2TT baseline on the same card observed peak GPU memory of 44,175 MiB for 2B with `mem_fraction_static: 0.5` and 75,807 MiB for 9B-FP8 with `mem_fraction_static: 0.875`; their load times were 26.1 s and 32.1 s.
 
+A follow-up audio-encoder check on one RTX 5080 (16 GB) used the 2B package with 6 s and 15 s recordings: the padded batch with a mask, the lengths-only batch and concatenated features all matched the official per-recording outputs exactly (600/1500 mel frames, 78/195 output tokens).
+
 ### Real-checkpoint accelerator tests
 
 `tests/unit_test/index_translate/test_accelerator.py` starts the real serving path for each family and checks an HTTP response. Set `INDEX_ECHO_TEST_MODEL` and `INDEX_ECHO_TEST_AUDIO` for Echo S2TT, `INDEX_OMNI_TEST_MODEL` for Omni, and `INDEX_S2ST_TEST_MODEL` for S2ST; `INDEX_ECHO_TEST_CONFIG`, `INDEX_OMNI_TEST_CONFIG`, and `INDEX_S2ST_TEST_CONFIG` select non-default example configs. For example:

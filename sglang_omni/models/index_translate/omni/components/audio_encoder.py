@@ -14,7 +14,10 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoder,
 )
 
-from sglang_omni.models.index_translate.audio import build_connector_from_state_dict
+from sglang_omni.models.index_translate.audio import (
+    build_connector_from_state_dict,
+    num_audio_tokens,
+)
 from sglang_omni.models.index_translate.checkpoint_omni import (
     prepare_split_views,
     read_json_object,
@@ -33,6 +36,138 @@ CONNECTOR_PREFIX = "connector."
 class AudioEncoderResult(TypedDict, total=False):
     audio_embeds: torch.Tensor
     audio_feature_lengths: torch.Tensor
+    audio_output_lengths: torch.Tensor
+
+
+def split_audio_clips(
+    input_features: torch.Tensor,
+    feature_attention_mask: torch.Tensor | None,
+    audio_feature_lengths: torch.Tensor | None,
+) -> tuple[list[torch.Tensor], list[int]]:
+    """Split a single or padded batch of features into per-clip mel tensors.
+
+    The official Index-Translate-Omni runtime encodes one recording at a time,
+    while the Qwen3-Omni frontend can hand over a padded batch with a mask.
+    Splitting here preserves the official per-recording result for both forms.
+    """
+    time_steps = int(input_features.shape[-1])
+    mask = feature_attention_mask
+    if mask is not None:
+        mask = mask.to(device=input_features.device, dtype=torch.bool)
+        if mask.ndim == 1:
+            mask = mask.unsqueeze(0)
+        elif mask.ndim != 2:
+            raise ValueError("feature_attention_mask must be one or two dimensional")
+        else:
+            pass
+    else:
+        pass
+    lengths = audio_feature_lengths
+    if lengths is not None:
+        lengths = lengths.to(device=input_features.device, dtype=torch.long).view(-1)
+        if lengths.numel() == 0 or bool((lengths <= 0).any().item()):
+            raise ValueError("audio_feature_lengths must contain positive lengths")
+        else:
+            pass
+    else:
+        pass
+
+    if input_features.ndim == 3:
+        batch_size = int(input_features.shape[0])
+        if mask is not None:
+            expected_mask_shape = (batch_size, time_steps)
+            if tuple(mask.shape) != expected_mask_shape:
+                raise ValueError(
+                    "feature_attention_mask must match input_features batch and time "
+                    f"dimensions {expected_mask_shape}, got {tuple(mask.shape)}"
+                )
+            else:
+                pass
+            mask_lengths = mask.sum(dim=1)
+            if bool((mask_lengths <= 0).any().item()):
+                raise ValueError(
+                    "feature_attention_mask must contain at least one valid frame "
+                    "per row"
+                )
+            else:
+                pass
+            if lengths is not None and not torch.equal(lengths, mask_lengths):
+                raise ValueError(
+                    "audio_feature_lengths must match feature_attention_mask sums"
+                )
+            else:
+                pass
+            clip_lengths = mask_lengths.tolist()
+            clips = [
+                input_features[index][:, mask[index]].contiguous()
+                for index in range(batch_size)
+            ]
+        elif lengths is not None:
+            if lengths.numel() != batch_size:
+                raise ValueError(
+                    "audio_feature_lengths must have one entry per input_features row"
+                )
+            else:
+                pass
+            if int(lengths.max().item()) > time_steps:
+                raise ValueError(
+                    "audio_feature_lengths cannot exceed input_features time dimension"
+                )
+            else:
+                pass
+            clip_lengths = lengths.tolist()
+            clips = [
+                input_features[index][:, : int(length)].contiguous()
+                for index, length in enumerate(clip_lengths)
+            ]
+        else:
+            clip_lengths = [time_steps] * batch_size
+            clips = [input_features[index].contiguous() for index in range(batch_size)]
+        return clips, [int(length) for length in clip_lengths]
+    elif input_features.ndim == 2:
+        if mask is not None:
+            if mask.shape[0] != 1 or mask.shape[1] != time_steps:
+                raise ValueError(
+                    "2D input_features with feature_attention_mask needs a single "
+                    "matching mask row"
+                )
+            else:
+                pass
+            if lengths is not None and int(lengths.sum().item()) != int(
+                mask.sum().item()
+            ):
+                raise ValueError(
+                    "audio_feature_lengths must match the feature_attention_mask sum"
+                )
+            else:
+                pass
+            if int(mask.sum().item()) <= 0:
+                raise ValueError(
+                    "feature_attention_mask must contain at least one valid frame"
+                )
+            else:
+                pass
+            clip = input_features[:, mask[0]].contiguous()
+            return [clip], [int(mask.sum().item())]
+        elif lengths is not None:
+            total_length = int(lengths.sum().item())
+            if total_length != time_steps:
+                raise ValueError(
+                    "concatenated 2D input_features must equal the sum of "
+                    "audio_feature_lengths"
+                )
+            else:
+                pass
+            clips = list(torch.split(input_features, lengths.tolist(), dim=-1))
+            return [clip.contiguous() for clip in clips], [
+                int(length) for length in lengths.tolist()
+            ]
+        else:
+            return [input_features.contiguous()], [time_steps]
+    else:
+        raise ValueError(
+            f"input_features must be two or three dimensional, got {input_features.ndim}"
+        )
 
 
 def build_audio_config(
@@ -81,35 +216,28 @@ class IndexOmniAudioEncoder(nn.Module):
         feature_attention_mask: torch.Tensor | None = None,
         audio_feature_lengths: torch.Tensor | None = None,
     ) -> AudioEncoderResult:
-        if input_features.dim() == 3:
-            if input_features.shape[0] != 1:
-                raise ValueError(
-                    "Index-Omni audio encoder handles one clip per forward call"
-                )
-            else:
-                features = input_features[0]
-        else:
-            features = input_features
-        lengths = audio_feature_lengths
-        if lengths is None:
-            if feature_attention_mask is None:
-                lengths = torch.tensor([features.shape[-1]], dtype=torch.long)
-            elif feature_attention_mask.dim() == 2:
-                lengths = feature_attention_mask.to(dtype=torch.long).sum(dim=1)
-            elif feature_attention_mask.dim() == 1:
-                lengths = feature_attention_mask.to(dtype=torch.long).sum().view(1)
-            else:
-                raise ValueError(
-                    "audio feature_attention_mask must be one or two dimensional"
-                )
-        else:
-            pass
+        clips, lengths = split_audio_clips(
+            input_features,
+            feature_attention_mask,
+            audio_feature_lengths,
+        )
         device = self.audio_tower.conv2d1.weight.device
         tower_dtype = self.audio_tower.conv2d1.weight.dtype
-        features = features.to(device=device, dtype=tower_dtype)
-        lengths = lengths.to(device=device, dtype=torch.long)
         with torch.no_grad():
-            encoded = self.audio_tower(features, feature_lens=lengths).last_hidden_state
+            encoded_clips = []
+            for clip, length in zip(clips, lengths):
+                feature_lens = torch.tensor(
+                    [length],
+                    device=device,
+                    dtype=torch.long,
+                )
+                encoded_clips.append(
+                    self.audio_tower(
+                        clip.to(device=device, dtype=tower_dtype),
+                        feature_lens=feature_lens,
+                    ).last_hidden_state
+                )
+            encoded = torch.cat(encoded_clips, dim=0)
             connector_parameter = next(self.connector.parameters())
             audio_embeds = self.connector(
                 encoded.to(
@@ -117,7 +245,26 @@ class IndexOmniAudioEncoder(nn.Module):
                     dtype=connector_parameter.dtype,
                 )
             )
-        return {"audio_embeds": audio_embeds}
+        feature_lengths = torch.tensor(
+            lengths,
+            device=device,
+            dtype=torch.long,
+        )
+        output_lengths = torch.tensor(
+            [num_audio_tokens(length) for length in lengths],
+            device=device,
+            dtype=torch.long,
+        )
+        return {
+            "audio_embeds": audio_embeds,
+            "audio_feature_lengths": feature_lengths,
+            "audio_output_lengths": output_lengths,
+        }
 
 
-__all__ = ["AudioEncoderResult", "IndexOmniAudioEncoder", "build_audio_config"]
+__all__ = [
+    "AudioEncoderResult",
+    "IndexOmniAudioEncoder",
+    "build_audio_config",
+    "split_audio_clips",
+]
